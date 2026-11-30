@@ -217,11 +217,17 @@ _nvm_resolve_version() {
     REPLY="${matches[1]:t}"
 }
 
-# Put an installed version's bin directory first on PATH, replacing any other
-# nvm-managed version that's there.
+# Put an installed version's bin directory on PATH. If another nvm-managed
+# version is already there it is swapped in place, as `nvm use` does, so the
+# order of PATH never changes on cd. Otherwise it goes first.
 _nvm_use_version() {
     local dir="$NVM_DIR/versions/node/$1"
-    path=( "$dir/bin" ${path:#$NVM_DIR/versions/node/*/bin} )
+    local i=$path[(i)$NVM_DIR/versions/node/*/bin]
+    if (( i <= $#path )); then
+        path[i]="$dir/bin"
+    else
+        path=( "$dir/bin" $path )
+    fi
     export NVM_BIN="$dir/bin" NVM_INC="$dir/include/node"
 }
 
