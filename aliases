@@ -6,7 +6,8 @@
 # source ~/.variables
 
 PATH=$PATH:$HOME/bin:$HOME/.composer/vendor/bin:~/sites/tools/flutter/bin
-PATH=$(pyenv root)/shims:$PATH
+# Same as $(pyenv root)/shims, without running pyenv (~40ms) on every shell start
+PATH=${PYENV_ROOT:-$HOME/.pyenv}/shims:$PATH
 # PATH="/Users/Shared/Herd/services/postgresql/16/bin:$PATH"
 PATH="/Users/jakebathman/Library/Application Support/Postgres/var-16/postgresql.conf:$PATH"
 export PATH

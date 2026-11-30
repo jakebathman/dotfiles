@@ -1,15 +1,16 @@
 
 
-# Record the initial start time
-start_time=$(gdate +%s.%N)
+# Record the initial start time ($EPOCHREALTIME is a zsh builtin, so this
+# doesn't cost a gdate process on every shell start)
+zmodload zsh/datetime
+start_time=$EPOCHREALTIME
 
-# Function to calculate, print elapsed time with a custom message, and reset start time
+# Function to calculate, print elapsed time with a custom message, and reset start time.
+# To profile startup, call it between sections: print_elapsed_time "after oh-my-zsh"
 print_elapsed_time() {
     local message=$1
-    local current_time=$(gdate +%s.%N)
-    local elapsed_time=$(echo "$current_time - $start_time" | bc)
-    echo "${message}: ${elapsed_time}s"
-    start_time=$current_time  # Reset the start time
+    printf '%s: %.3fs\n' "$message" $(( EPOCHREALTIME - start_time ))
+    start_time=$EPOCHREALTIME  # Reset the start time
 }
 
 
@@ -91,6 +92,13 @@ plugins=(
     systemd
 )
 
+# Homebrew's completions (including autojump's _j) have to be on fpath before
+# oh-my-zsh runs compinit. Otherwise they need a second compinit later, which
+# costs another ~30ms per shell.
+typeset -U fpath
+BREW_PREFIX="${HOMEBREW_PREFIX:-/opt/homebrew}" # saves autojump.zsh a `brew --prefix` call
+[[ -d "$BREW_PREFIX/share/zsh/site-functions" ]] && fpath=("$BREW_PREFIX/share/zsh/site-functions" $fpath)
+
 source $ZSH/oh-my-zsh.sh
 
 # User configuration
@@ -157,9 +165,9 @@ test -e "${HOME}/.iterm2_shell_integration.zsh" && source "${HOME}/.iterm2_shell
 ## Change the EOL character when no EOL is used (defaults to inverse %)
 PROMPT_EOL_MARK=""
 
-# Fix issue with autojump (j) autocomplete
-# More info: https://github.com/wting/autojump/issues/353
-autoload -U compinit; compinit
+# autojump (j) autocomplete used to need a second `compinit` here
+# (https://github.com/wting/autojump/issues/353). That's now handled by putting
+# Homebrew's site-functions on fpath before oh-my-zsh loads, above.
 
 clear;
 
@@ -168,57 +176,122 @@ export PATH="$HOME/.yarn/bin:$HOME/.config/yarn/global/node_modules/.bin:/usr/lo
 # export PATH="/usr/local/opt/php@7.4/sbin:$PATH"
 # export PATH="/usr/local/opt/php@8.0/bin:$PATH"
 
-# Lazy load nvm to speed up shell startup time
+# nvm.sh takes ~500ms to source, so it is never loaded during shell startup or
+# on cd. Node versions are switched by putting the right
+# $NVM_DIR/versions/node/<version>/bin directory on PATH, which is the part of
+# `nvm use` that matters here. nvm.sh itself is only sourced the first time the
+# `nvm` command is run.
 export NVM_DIR="$HOME/.nvm"
 
-_load_nvm() {
-    unset -f nvm node npm npx _load_nvm
-    [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+nvm() {
+    unset -f nvm
+    # --no-use: keep the node version that's already on PATH
+    [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh" --no-use
+    nvm "$@"
 }
 
-nvm()  { _load_nvm && nvm "$@"; }
-node() { _load_nvm && node "$@"; }
-npm()  { _load_nvm && npm "$@"; }
-npx()  { _load_nvm && npx "$@"; }
+# Resolve a version the way nvm does ("24", "v20.19", "lts/iron", "default")
+# to the newest matching installed version, e.g. v24.22.3. Sets REPLY and
+# returns 0, or returns 1 if nothing installed matches.
+_nvm_resolve_version() {
+    local spec="$1" pattern
+    local -a matches
+    REPLY=
+
+    # Follow alias files: default -> 24, lts/* -> lts/krypton -> v24.11.1
+    repeat 5; do
+        [[ -n "$spec" && -f "$NVM_DIR/alias/$spec" ]] || break
+        read -r spec < "$NVM_DIR/alias/$spec"
+    done
+
+    [[ "$spec" == v[0-9]* ]] && spec="${spec#v}"
+    case "$spec" in
+        node|stable) pattern='v*' ;;
+        ''|*[^0-9.]*) return 1 ;;
+        *) pattern="v${spec}(|.*)" ;;
+    esac
+
+    # n sorts numerically (v22.23 above v22.9), On puts the newest first
+    matches=( "$NVM_DIR"/versions/node/${~pattern}(N/nOn) )
+    (( $#matches )) || return 1
+    REPLY="${matches[1]:t}"
+}
+
+# Put an installed version's bin directory first on PATH, replacing any other
+# nvm-managed version that's there.
+_nvm_use_version() {
+    local dir="$NVM_DIR/versions/node/$1"
+    path=( "$dir/bin" ${path:#$NVM_DIR/versions/node/*/bin} )
+    export NVM_BIN="$dir/bin" NVM_INC="$dir/include/node"
+}
 
 # When cd-ing into a directory, set node version based on .nvmrc file if it exists
 autoload -U add-zsh-hook
 
 load-nvmrc() {
-    (( $+functions[_load_nvm] )) && _load_nvm
-    local nvmrc_path
-    nvmrc_path="$(nvm_find_nvmrc)"
-    
-    if [ -n "$nvmrc_path" ]; then
-        nvm use --silent
-        echo $Pink"node.js   $BPink$(nvm current) $Pink(.nvmrc)"$NC
-    else
-        # If this directory has a package.json file, check if it has an "engines" field specifying a node version
-        if [ -f package.json ]; then
-            local package_node_version
-            package_node_version=$(jq -r '.engines.node // empty' package.json 2>/dev/null)
-            if [ -n "$package_node_version" ]; then
-                nvm use "$package_node_version" --silent
-                echo $Pink"node.js   $BPink$(nvm current) $Pink(package.json engine is $package_node_version, no .nvmrc found)"$NC
-            else
-                # If no "engines" field is found, use the default version
-                echo $Pink"node.js   $BPink$(nvm current) $Pink(nvm default)"$NC
-                nvm use default --silent
-            fi
+    local dir="$PWD" spec
+
+    # Nearest .nvmrc in this directory or a parent
+    while [[ ! -f "$dir/.nvmrc" && "$dir" != / ]]; do
+        dir="${dir:h}"
+    done
+
+    if [[ -f "$dir/.nvmrc" ]]; then
+        read -r spec < "$dir/.nvmrc"
+        spec="${spec%$'\r'}"
+        if _nvm_resolve_version "$spec"; then
+            _nvm_use_version "$REPLY"
+        else
+            # Not resolvable from disk (not installed, "system", an unknown
+            # alias): hand it to the real nvm, which is slow but handles it
+            nvm use --silent
+        fi
+        echo $Pink"node.js   $BPink${${NVM_BIN:h:t}:-none} $Pink(.nvmrc)"$NC
+    elif [[ -f package.json ]]; then
+        # No .nvmrc: check package.json for an "engines" field specifying a
+        # node version. jq only runs if the file mentions "engines" at all.
+        if [[ "$(<package.json)" == *'"engines"'* ]]; then
+            spec="$(jq -r '.engines.node // empty' package.json 2>/dev/null)"
+        fi
+        if [[ -n "$spec" ]]; then
+            # Only a plain version can be switched to. A range like ">=18"
+            # leaves the current version alone, same as `nvm use ">=18"` did.
+            _nvm_resolve_version "$spec" && _nvm_use_version "$REPLY"
+            echo $Pink"node.js   $BPink${${NVM_BIN:h:t}:-none} $Pink(package.json engine is $spec, no .nvmrc found)"$NC
+        else
+            # If no "engines" field is found, use the default version
+            _nvm_resolve_version default && _nvm_use_version "$REPLY"
+            echo $Pink"node.js   $BPink${${NVM_BIN:h:t}:-none} $Pink(nvm default)"$NC
         fi
     fi
 }
 
 add-zsh-hook chpwd load-nvmrc
+
+# A new shell starts on the nvm default, unless it inherited a node version
+# from its parent shell (same rule nvm.sh applies when it loads)
+if (( ! $path[(I)$NVM_DIR/versions/node/*/bin] )); then
+    _nvm_resolve_version default && _nvm_use_version "$REPLY"
+fi
 load-nvmrc
 
 # When cd-ing into a directory with a composer.json (Laravel repo, close
 # enough), switch Herd's CLI PHP version to match.
+#
+# This used to run `herd which-php` and `herd use` on every cd. Each `herd`
+# call starts bash plus three PHP processes, and `herd use` then scripts the
+# Herd app, so a cd took 1-2 seconds. The lookup below reads the same files
+# `herd which-php` reads, and `herd use` only runs when the version actually
+# has to change.
+HERD_HOME="$HOME/Library/Application Support/Herd"
+
+# Sets REPLY to the nearest directory at or above $PWD that has a composer.json
 _find_composer_root() {
     local dir="$PWD"
+    REPLY=
     while [ "$dir" != "/" ]; do
         if [ -f "$dir/composer.json" ]; then
-            print -r -- "$dir"
+            REPLY="$dir"
             return 0
         fi
         dir="${dir:h}"
@@ -226,25 +299,67 @@ _find_composer_root() {
     return 1
 }
 
+# Sets REPLY to the PHP version Herd has pinned for the site in directory $1
+# (e.g. "8.3"), from `herd isolate` or a .valetphprc/.valetrc file. Returns 1
+# if the site isn't pinned, which means it runs on Herd's global version.
+_herd_site_php() {
+    local root="${1:A}" site="${1:t}" tld=test link line digits
+    REPLY=
+
+    # A linked site can be served under a different name than its directory
+    for link in "$HERD_HOME"/config/valet/Sites/*(N@); do
+        if [[ "${link:A}" == "$root" ]]; then
+            site="${link:t}"
+            break
+        fi
+    done
+
+    if [[ "$(<$HERD_HOME/config/valet/config.json)" =~ '"tld"[[:space:]]*:[[:space:]]*"([^"]+)"' ]]; then
+        tld="$match[1]"
+    fi
+
+    # `herd isolate` records the version on the first line of the site's nginx config
+    if [[ -f "$HERD_HOME/config/valet/Nginx/$site.$tld" ]]; then
+        read -r line < "$HERD_HOME/config/valet/Nginx/$site.$tld"
+        [[ "$line" == '# ISOLATED_PHP_VERSION'* ]] && digits="${line//[^0-9]/}"
+    fi
+
+    if [[ -z "$digits" && -f "$root/.valetphprc" ]]; then
+        read -r line < "$root/.valetphprc"
+        digits="${line//[^0-9]/}"
+    fi
+
+    if [[ -z "$digits" && -f "$root/.valetrc" ]]; then
+        while read -r line || [[ -n "$line" ]]; do
+            [[ "${line:l}" == php=* ]] && digits="${line//[^0-9]/}"
+        done < "$root/.valetrc"
+    fi
+
+    # Herd ignores a pinned version that isn't installed
+    [[ -n "$digits" && -x "$HERD_HOME/bin/php$digits" ]] || return 1
+    REPLY="${digits[1]}.${digits[2,-1]}"
+}
+
 load-herd-php() {
-    local project_root
-    project_root="$(_find_composer_root)" || return
+    _find_composer_root || return
+    local project_root="$REPLY"
 
-    local target_php
-    target_php="$(herd which-php 2>/dev/null)"
-    [ -z "$target_php" ] && return
-    target_php="$(realpath "$target_php" 2>/dev/null)"
-    [ -z "$target_php" ] && return
+    # Herd's global version is whatever its `php` symlink points at (bin/php85)
+    local php_link="$HERD_HOME/bin/php"
+    local version="${${php_link:A:t}#php}"
+    [[ "$version" == <-> ]] || return
+    version="${version[1]}.${version[2,-1]}"
 
-    local version="${target_php##*/php}"
-    version="${version:0:1}.${version:1}"
-    herd use "$version" >/dev/null 2>&1
+    if _herd_site_php "$project_root" && [[ "$REPLY" != "$version" ]]; then
+        version="$REPLY"
+        herd use "$version" >/dev/null 2>&1
+    fi
     echo $Pink"Herd PHP  $BPink${version}$NC"
 
     local required
-    required="$(jq -r '.require.php // empty' "$project_root/composer.json" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)"
-    if [ -n "$required" ] && [ "$required" != "$version" ]; then
-        echo $BYellow"Warning: composer.json requires PHP $required, Herd is using $version$NC"
+    required="$(jq -r '.require.php // empty' "$project_root/composer.json" 2>/dev/null)"
+    if [[ "$required" =~ '[0-9]+\.[0-9]+' && "$MATCH" != "$version" ]]; then
+        echo $BYellow"Warning: composer.json requires PHP $MATCH, Herd is using $version$NC"
     fi
 }
 
@@ -254,9 +369,8 @@ load-herd-php
 # Prefer the project's vendor/bin/duster (the version CI uses) over the
 # global composer install, which can drift out of date and lint differently.
 duster() {
-    local project_root
-    if project_root="$(_find_composer_root)" && [ -x "$project_root/vendor/bin/duster" ]; then
-        "$project_root/vendor/bin/duster" "$@"
+    if _find_composer_root && [ -x "$REPLY/vendor/bin/duster" ]; then
+        "$REPLY/vendor/bin/duster" "$@"
     else
         command duster "$@"
     fi
@@ -325,9 +439,228 @@ export HERD_PHP_84_INI_SCAN_DIR="/Users/jakebathman/Library/Application Support/
 # Created by `pipx` on 2025-05-06 16:29:30
 export PATH="$PATH:/Users/jakebathman/.local/bin"
 
-
 # Herd injected PHP 8.5 configuration.
 export HERD_PHP_85_INI_SCAN_DIR="/Users/jakebathman/Library/Application Support/Herd/config/php/85/"
 
-# Added by Antigravity
-export PATH="/Users/jakebathman/.antigravity/antigravity/bin:$PATH"
+
+# Herd injected PHP 8.6 configuration.
+export HERD_PHP_86_INI_SCAN_DIR="/Users/jakebathman/Library/Application Support/Herd/config/php/86"
+
+compdef _cf cf
+
+# zsh completion for cf -*- shell-script -*-
+
+__cf_debug() {
+    local file="$BASH_COMP_DEBUG_FILE"
+    if [[ -n ${file} ]]; then
+        echo "$*" >> "${file}"
+    fi
+}
+
+_cf() {
+    local shellCompDirectiveError=1
+    local shellCompDirectiveNoSpace=2
+    local shellCompDirectiveNoFileComp=4
+    local shellCompDirectiveFilterFileExt=8
+    local shellCompDirectiveFilterDirs=16
+    local shellCompDirectiveKeepOrder=32
+
+    local lastParam lastChar flagPrefix requestComp out directive comp lastComp noSpace keepOrder
+    local -a completions
+
+    __cf_debug "\n========= starting completion logic =========="
+    __cf_debug "CURRENT: ${CURRENT}, words[*]: ${words[*]}"
+
+    # The user could have moved the cursor backwards on the command-line.
+    # We need to trigger completion from the $CURRENT location, so we need
+    # to truncate the command-line ($words) up to the $CURRENT location.
+    # (We cannot use $CURSOR as its value does not work when a command is an alias.)
+    words=( "${=words[1,CURRENT]}" )
+    __cf_debug "Truncated words[*]: ${words[*]},"
+
+    lastParam=${words[-1]}
+    lastChar=${lastParam[-1]}
+    __cf_debug "lastParam: ${lastParam}, lastChar: ${lastChar}"
+
+    # For zsh, when completing a flag with an = (e.g., cf -n=<TAB>)
+    # completions must be prefixed with the flag
+    setopt local_options BASH_REMATCH
+    if [[ "${lastParam}" =~ '-.*=' ]]; then
+        # We are dealing with a flag with an =
+        flagPrefix="-P ${BASH_REMATCH}"
+    fi
+
+    # Prepare the command to obtain completions, ensuring arguments are quoted for eval
+    local -a args_to_quote=("${(@)words[2,-1]}")
+    if [ "${lastChar}" = "" ]; then
+        # If the last parameter is complete (there is a space following it)
+        # We add an extra empty parameter so we can indicate this to the go completion code.
+        __cf_debug "Adding extra empty parameter"
+        args_to_quote+=("")
+    fi
+
+    # Use Zsh's (q) flag to quote each argument safely for eval
+    local quoted_args=("${(@q)args_to_quote}")
+
+    # Join the main command and the quoted arguments into a single string for eval
+    requestComp="cf complete -- ${quoted_args[*]}"
+
+    __cf_debug "About to call: eval ${requestComp}"
+
+    # Use eval to handle any environment variables and such
+    out=$(eval ${requestComp} 2>/dev/null)
+    __cf_debug "completion output: ${out}"
+
+    # Extract the directive integer following a : from the last line
+    local lastLine
+    while IFS='
+' read -r line; do
+        lastLine=${line}
+    done < <(printf "%s
+" "${out[@]}")
+    __cf_debug "last line: ${lastLine}"
+
+    if [ "${lastLine[1]}" = : ]; then
+        directive=${lastLine[2,-1]}
+        # Remove the directive including the : and the newline
+        local suffix
+        (( suffix=${#lastLine}+2))
+        out=${out[1,-$suffix]}
+    else
+        # There is no directive specified.  Leave $out as is.
+        __cf_debug "No directive found.  Setting to default"
+        directive=0
+    fi
+
+    __cf_debug "directive: ${directive}"
+    __cf_debug "completions: ${out}"
+    __cf_debug "flagPrefix: ${flagPrefix}"
+
+    if [ $((directive & shellCompDirectiveError)) -ne 0 ]; then
+        __cf_debug "Completion received error. Ignoring completions."
+        return
+    fi
+
+    local activeHelpMarker="%"
+    local endIndex=${#activeHelpMarker}
+    local startIndex=$((${#activeHelpMarker}+1))
+    local hasActiveHelp=0
+    while IFS='
+' read -r comp; do
+        # Check if this is an activeHelp statement (i.e., prefixed with $activeHelpMarker)
+        if [ "${comp[1,$endIndex]}" = "$activeHelpMarker" ];then
+            __cf_debug "ActiveHelp found: $comp"
+            comp="${comp[$startIndex,-1]}"
+            if [ -n "$comp" ]; then
+                compadd -x "${comp}"
+                __cf_debug "ActiveHelp will need delimiter"
+                hasActiveHelp=1
+            fi
+            continue
+        fi
+
+        if [ -n "$comp" ]; then
+            # If requested, completions are returned with a description.
+            # The description is preceded by a TAB character.
+            # For zsh's _describe, we need to use a : instead of a TAB.
+            # We first need to escape any : as part of the completion itself.
+            comp=${comp//:/\:}
+
+            local tab="$(printf '\t')"
+            comp=${comp//$tab/:}
+
+            __cf_debug "Adding completion: ${comp}"
+            completions+=${comp}
+            lastComp=$comp
+        fi
+    done < <(printf "%s
+" "${out[@]}")
+
+    # Add a delimiter after the activeHelp statements, but only if:
+    # - there are completions following the activeHelp statements, or
+    # - file completion will be performed (so there will be choices after the activeHelp)
+    if [ $hasActiveHelp -eq 1 ]; then
+        if [ ${#completions} -ne 0 ] || [ $((directive & shellCompDirectiveNoFileComp)) -eq 0 ]; then
+            __cf_debug "Adding activeHelp delimiter"
+            compadd -x "--"
+            hasActiveHelp=0
+        fi
+    fi
+
+    if [ $((directive & shellCompDirectiveNoSpace)) -ne 0 ]; then
+        __cf_debug "Activating nospace."
+        noSpace="-S ''"
+    fi
+
+    if [ $((directive & shellCompDirectiveKeepOrder)) -ne 0 ]; then
+        __cf_debug "Activating keep order."
+        keepOrder="-V"
+    fi
+
+    if [ $((directive & shellCompDirectiveFilterFileExt)) -ne 0 ]; then
+        # File extension filtering
+        local filteringCmd
+        filteringCmd='_files'
+        for filter in ${completions[@]}; do
+            if [ ${filter[1]} != '*' ]; then
+                # zsh requires a glob pattern to do file filtering
+                filter="\*.$filter"
+            fi
+            filteringCmd+=" -g $filter"
+        done
+        filteringCmd+=" ${flagPrefix}"
+
+        __cf_debug "File filtering command: $filteringCmd"
+        _arguments '*:filename:'"$filteringCmd"
+    elif [ $((directive & shellCompDirectiveFilterDirs)) -ne 0 ]; then
+        # File completion for directories only
+        local subdir
+        subdir="${completions[1]}"
+        if [ -n "$subdir" ]; then
+            __cf_debug "Listing directories in $subdir"
+            pushd "${subdir}" >/dev/null 2>&1
+        else
+            __cf_debug "Listing directories in ."
+        fi
+
+        local result
+        _arguments '*:dirname:_files -/'" ${flagPrefix}"
+        result=$?
+        if [ -n "$subdir" ]; then
+            popd >/dev/null 2>&1
+        fi
+        return $result
+    else
+        __cf_debug "Calling _describe"
+        if eval _describe $keepOrder "completions" completions -Q ${flagPrefix} ${noSpace}; then
+            __cf_debug "_describe found some completions"
+
+            # Return the success of having called _describe
+            return 0
+        else
+            __cf_debug "_describe did not find completions."
+            __cf_debug "Checking if we should do file completion."
+            if [ $((directive & shellCompDirectiveNoFileComp)) -ne 0 ]; then
+                __cf_debug "deactivating file completion"
+
+                # Return 0 to indicate completion is finished and prevent zsh from
+                # trying other completion algorithms (which could cause hanging).
+                # We use NoFileComp directive to explicitly disable file completion.
+                return 0
+            else
+                # Perform file completion
+                __cf_debug "Activating file completion"
+
+                # We must return the result of this command, so it must be the
+                # last command, or else we must store its result to return it.
+                _arguments '*:filename:_files'" ${flagPrefix}"
+            fi
+        fi
+    fi
+}
+
+# don't run the completion function when being sourced or eval-ed
+if [ "${funcstack[1]}" = "_cf" ]; then
+    _cf
+fi
+

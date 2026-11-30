@@ -26,3 +26,4 @@ fi
 export PATH="$PATH:$HOME/.rvm/bin"
 
 clear;
+. "$HOME/.cargo/env"
